@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PDF Plan de Pagos → CSV / Excel</title>
+
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; background:#f6f7fb; margin:24px; }
+    .card { max-width: 980px; margin:auto; padding:22px; background:#fff; border-radius:16px; box-shadow:0 10px 30px rgba(0,0,0,.08); }
+    h1 { margin: 0 0 6px; }
+    .muted { color:#6b7280; font-size:14px; margin: 0 0 14px; }
+    .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin: 14px 0; }
+    input[type="file"] { padding:8px; }
+    button { padding:10px 14px; border:0; border-radius:10px; font-weight:600; cursor:pointer; }
+    button.primary { background:#0f172a; color:#fff; }
+    button.secondary { background:#e5e7eb; color:#111827; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .status { margin-top: 10px; font-size:14px; }
+    .ok { color:#065f46; }
+    .warn { color:#92400e; }
+    .errorBox { display:none; margin-top:10px; padding:10px 12px; border-radius:12px; background:#fff7ed; border:1px solid #fed7aa; color:#7c2d12; white-space:pre-wrap; }
+    pre { background:#020617; color:#e5e7eb; padding:12px; border-radius:12px; max-height:280px; overflow:auto; font-size:12.5px; }
+    .grid { display:grid; grid-template-columns: 1fr 1fr; gap:12px; }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+
+  <!-- ✅ Local libs (pon estos archivos en tu repo) -->
+  <script src="./pdf.min.js"></script>
+  <script src="./xlsx.full.min.js"></script>
+</head>
+
+<body>
+  <div class="card">
+    <h1>PDF Plan de Pagos → CSV / Excel</h1>
+    <p class="muted">
+      Sube tu PDF (digital) y descarga el plan con desglose <b>Capital vs Aval</b> en CSV o Excel.
+    </p>
+
+    <div class="row">
+      <input id="pdfFile" type="file" accept="application/pdf" />
+      <button class="primary" id="processBtn">Procesar PDF</button>
+      <button class="secondary" id="csvBtn" disabled>Descargar CSV</button>
+      <button class="secondary" id="xlsxBtn" disabled>Descargar Excel</button>
+    </div>
+
+    <div id="status" class="status muted"></div>
+    <div id="errorBox" class="errorBox"></div>
+
+    <div class="grid" style="margin-top: 12px;">
+      <div>
+        <h3 style="margin:10px 0 8px;">Vista previa CSV</h3>
+        <pre id="csvPreview">(aquí verás el CSV)</pre>
+      </div>
+      <div>
+        <h3 style="margin:10px 0 8px;">Resumen</h3>
+        <pre id="summaryPreview">(aquí verás el resumen)</pre>
+      </div>
+    </div>
+  </div>
+
+<script>
+  // ====== Helpers UI ======
+  const fileInput = document.getElementById("pdfFile");
+  const processBtn = document.getElementById("processBtn");
+  const csvBtn = document.getElementById("csvBtn");
+  const xlsxBtn = document.getElementById("xlsxBtn");
+  const statusEl = document.getElementById("status");
+  const errorBox = document.getElementById("errorBox");
+  const csvPreview = document.getElementById("csvPreview");
+  const summaryPreview = document.getElementById("summaryPreview");
+
+  let latestRows = null;     // filas plan pagos (con capital/aval)
+  let latestSummary = null;  // info resumen
+  let latestCsv = "";
+
+  function setStatus(msg, cls="muted") {
+    statusEl.className = "status " + cls;
+    statusEl.textContent = msg;
+  }
+  function showError(err) {
+    errorBox.style.display = "block";
+    errorBox.textContent = (err && err.stack) ? err.stack : String(err);
+    console.error(err);
+  }
+  function clearError() {
+    errorBox.style.display = "none";
+    errorBox.textContent = "";
+  }
+
+  // ====== PDF.js setup (local worker) ======
+  if (!window.pdfjsLib) {
+    setStatus("❌ No cargó PDF.js. Verifica que pdf.min.js exista en el repo.", "warn");
+    showError("No existe window.pdfjsLib");
+    throw new Error("pdfjsLib missing");
+  }
+  const pdfjsLib = window.pdfjsLib;
+
+  // worker local (pon pdf.worker.min.js en el repo)
+  try {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = "./pdf.worker.min.js";
+  } catch (e) {
+    console.warn("No se pudo setear worker, usará fake worker.", e);
+  }
+
+  // ====== Parsers ======
+  function normalizeText(t) {
+    return (t || "")
+      .replace(/\u00A0/g, " ")
+      .replace(/[ \t]+/g, " ")
+      .replace(/\n+/g, "\n");
+  }
+  function moneyToInt(s) {
+    if (!s) return null;
+    const digits = String(s).replace(/[^\d]/g, "");
+    return digits ? parseInt(digits, 10) : null;
+  }
+
+  async function extractTextFromPdf(file) {
+    const buf = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+
+    let text = "";
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p);
+      const content = await page.getTextContent();
+      text += content.items.map(i => i.str).join(" ") + "\n";
+    }
+    return normalizeText(text);
+  }
+
+  // Busca datos generales (tolerante)
+  function extractHeaderInfo(text) {
+    const numeroCuotas = (() => {
+      const m = text.match(/Número\s+de\s+cuotas:\s*(\d+)/i);
+      return m ? parseInt(m[1], 10) : null;
+    })();
+
+    const valorAvalTotal = (() => {
+      const m = text.match(/Valor\s+aval\s+\$\s*([\d\.,]+)/i);
+      return m ? moneyToInt(m[1]) : null;
+    })();
+
+    // Opcionales (si aparecen)
+    const numeroAval = (() => {
+      const m = text.match(/Número\s+de\s+Aval\s+Educativo:\s*([0-9]+)/i);
+      return m ? m[1] : "";
+    })();
+
+    const solicitante = (() => {
+      const m = text.match(/Solicitante:\s*([A-ZÁÉÍÓÚÑ ]{3,})/i);
+      return m ? m[1].trim() : "";
+    })();
+
+    const documento = (() => {
+      const m = text.match(/Documento:\s*([0-9\.]+)/i);
+      return m ? m[1].replace(/\./g,"") : "";
+    })();
+
+    const institucion = (() => {
+      const m = text.match(/Institución:\s*([A-ZÁÉÍÓÚÑ ]{3,})/i);
+      return m ? m[1].trim() : "";
+    })();
+
+    return { numeroCuotas, valorAvalTotal, numeroAval, solicitante, documento, institucion };
+  }
+
+  // Extrae filas del plan (cuota inicial + cuotas 1..N)
+  function extractPlanRows(text) {
+    const rows = [];
+
+    // Cuota inicial
+    const init = text.match(/Cuota\s+inicial\s+\$\s*([\d\.,]+)\s+(Pago\s+inmediato)/i);
+    if (init) {
+      rows.push({ numero: "Cuota inicial", fecha_pago: init[2], valor_total: moneyToInt(init[1]) });
+    }
+
+    // Cuotas numeradas
+    const re = /(\d+)\s+\$\s*([\d\.,]+)\s+(\d{2}-\d{2}-\d{4})/g;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      rows.push({ numero: parseInt(m[1],10), fecha_pago: m[3], valor_total: moneyToInt(m[2]) });
+    }
+
+    // ordenar
+    rows.sort((a,b) => {
+      if (a.numero === "Cuota inicial") return -1;
+      if (b.numero === "Cuota inicial") return 1;
+      return a.numero - b.numero;
+    });
+
+    return rows;
+  }
+
+  function inferNumeroCuotas(rows) {
+    const nums = rows.filter(r => typeof r.numero === "number").map(r => r.numero);
+    return nums.length ? Math.max(...nums) : null;
+  }
+
+  // Prorrateo en COP enteros que sume exacto:
+  // cuotas 1..N: (total//N) para 1..N-1 y remainder para N
+  function prorrateoEntero(total, n) {
+    const floorPart = Math.floor(total / n);
+    const parts = Array(n).fill(floorPart);
+    const sumFloor = floorPart * n;
+    parts[n-1] = floorPart + (total - sumFloor); // último ajusta
+    return parts;
+  }
+
+  function applyAval(rows, valorAvalTotal, numeroCuotas) {
+    const n = numeroCuotas;
+    const total = valorAvalTotal;
+
+    const parts = (total && n) ? prorrateoEntero(total, n) : Array(n || 0).fill(0);
+    const avalMap = {};
+    for (let i=0;i<(n||0);i++) avalMap[i+1] = parts[i];
+
+    return rows.map(r => {
+      const esCuota = typeof r.numero === "number";
+      const aval = esCuota ? (avalMap[r.numero] || 0) : 0;
+      return {
+        numero: r.numero,
+        fecha_pago: r.fecha_pago,
+        valor_total: r.valor_total,
+        aval_prorrateado: aval,
+        capital: (r.valor_total || 0) - aval
+      };
+    });
+  }
+
+  // CSV
+  function toCsv(rows) {
+    const headers = ["numero","fecha_pago","valor_total","aval_prorrateado","capital"];
+    const esc = (v) => {
+      const s = (v===null || v===undefined) ? "" : String(v);
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g,'""')}"` : s;
+    };
+    const lines = [headers.join(",")];
+    for (const r of rows) {
+      lines.push(headers.map(h => esc(r[h])).join(","));
+    }
+    return lines.join("\n");
+  }
+
+  function downloadBlob(filename, blob) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  // Excel (SheetJS)
+  function buildXlsx(rows, summary) {
+    if (!window.XLSX) throw new Error("No cargó XLSX. Verifica xlsx.full.min.js en el repo.");
+
+    const wb = XLSX.utils.book_new();
+
+    // Hoja Resumen
+    const resumenAOA = [
+      ["Plan de pagos - Desglose Capital vs Aval"],
+      [],
+      ["Número de Aval Educativo", summary.numeroAval || ""],
+      ["Solicitante", summary.solicitante || ""],
+      ["Documento", summary.documento || ""],
+      ["Institución", summary.institucion || ""],
+      ["Número de cuotas", summary.numeroCuotas ?? ""],
+      ["Valor aval (total)", summary.valorAvalTotal ?? ""],
+    ];
+    const wsResumen = XLSX.utils.aoa_to_sheet(resumenAOA);
+    XLSX.utils.book_append_sheet(wb, wsResumen, "Resumen");
+
+    // Hoja Plan_Pagos
+    const wsPlan = XLSX.utils.json_to_sheet(rows, { header: ["numero","fecha_pago","valor_total","aval_prorrateado","capital"] });
+    XLSX.utils.book_append_sheet(wb, wsPlan, "Plan_Pagos");
+
+    // generar archivo
+    const out = XLSX.write(wb, { bookType: "xlsx", type: "array" });
+    return new Blob([out], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  }
+
+  // ====== Action: procesar ======
+  processBtn.addEventListener("click", async () => {
+    clearError();
+    csvBtn.disabled = true;
+    xlsxBtn.disabled = true;
+    csvPreview.textContent = "(procesando…)";
+    summaryPreview.textContent = "(procesando…)";
+    latestRows = null;
+    latestCsv = "";
+    latestSummary = null;
+
+    const file = fileInput.files?.[0];
+    if (!file) {
+      setStatus("Sube un PDF primero.", "warn");
+      csvPreview.textContent = "(aquí verás el CSV)";
+      summaryPreview.textContent = "(aquí verás el resumen)";
+      return;
+    }
+
+    try {
+      setStatus("Leyendo PDF…");
+      const text = await extractTextFromPdf(file);
+
+      const info = extractHeaderInfo(text);
+      let plan = extractPlanRows(text);
+
+      if (!plan.length) throw new Error("No detecté filas del plan. ¿El PDF es escaneado o cambió el formato?");
+
+      if (!info.numeroCuotas) info.numeroCuotas = inferNumeroCuotas(plan);
+
+      const rowsFinal = applyAval(plan, info.valorAvalTotal, info.numeroCuotas);
+
+      latestRows = rowsFinal;
+      latestSummary = info;
+      latestCsv = toCsv(rowsFinal);
+
+      // previews
+      csvPreview.textContent = latestCsv;
+      summaryPreview.textContent = JSON.stringify(info, null, 2);
+
+      csvBtn.disabled = false;
+      xlsxBtn.disabled = false;
+
+      setStatus(`✅ Listo | Filas: ${rowsFinal.length} | Cuotas: ${info.numeroCuotas ?? "?"} | Aval: ${info.valorAvalTotal ?? "No encontrado"}`, "ok");
+
+    } catch (err) {
+      setStatus("❌ Error procesando el PDF. Mira el detalle.", "warn");
+      showError(err);
+      csvPreview.textContent = "(error)";
+      summaryPreview.textContent = "(error)";
+    }
+  });
+
+  // ====== Download buttons ======
+  csvBtn.addEventListener("click", () => {
+    if (!latestCsv) return;
+    downloadBlob("plan_de_pagos.csv", new Blob([latestCsv], { type: "text/csv;charset=utf-8" }));
+  });
+
+  xlsxBtn.addEventListener("click", () => {
+    if (!latestRows || !latestSummary) return;
+    try {
+      const blob = buildXlsx(latestRows, latestSummary);
+      downloadBlob("plan_de_pagos.xlsx", blob);
+    } catch (err) {
+      setStatus("❌ No pude generar Excel. Revisa el error.", "warn");
+      showError(err);
+    }
+  });
+</script>
+</body>
+</html>
